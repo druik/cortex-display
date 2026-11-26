@@ -1,6 +1,6 @@
 import { createClient } from '@supabase/supabase-js'
 import { NextRequest, NextResponse } from 'next/server'
-import { isValidApiKey } from '@/lib/config'
+import { USER_ID, isValidApiKey } from '@/lib/config'
 import { handleCors, optionsResponse, corsHeaders } from '@/lib/cors'
 
 const supabase = createClient(
@@ -17,39 +17,40 @@ export async function PATCH(request: NextRequest) {
   if (corsError) return corsError
 
   const origin = request.headers.get('origin')
-  const referer = request.headers.get('referer')
-  const isSameOrigin = origin?.includes('localhost') || referer?.includes('localhost')
-
-  if (!isSameOrigin) {
-    if (!isValidApiKey(request.headers.get('x-api-key'))) {
-      return NextResponse.json(
-        { error: 'Unauthorized' },
-        { status: 401, headers: corsHeaders(origin) }
-      )
-    }
+  if (!isValidApiKey(request.headers.get('x-api-key'))) {
+    return NextResponse.json(
+      { error: 'Unauthorized' },
+      { status: 401, headers: corsHeaders(origin) }
+    )
   }
 
   try {
-    const { id, action } = await request.json()
+    const { id, action = 'complete' } = await request.json()
 
-    if (!id) {
+    if (typeof id !== 'string' || !id.trim() || !['complete', 'undo', 'toggle_anchor'].includes(action)) {
       return NextResponse.json(
-        { error: 'Task ID required' },
+        { error: 'Valid task ID and action required' },
         { status: 400, headers: corsHeaders(origin) }
       )
     }
 
     if (action === 'toggle_anchor') {
-      const { data: task } = await supabase
+      const { data: task, error: readError } = await supabase
         .from('tasks')
         .select('is_anchor')
         .eq('id', id)
+        .eq('user_id', USER_ID)
         .single()
+
+      if (readError || !task) {
+        return NextResponse.json({ error: 'Task unavailable' }, { status: 404, headers: corsHeaders(origin) })
+      }
 
       const { error } = await supabase
         .from('tasks')
         .update({ is_anchor: !task?.is_anchor })
         .eq('id', id)
+        .eq('user_id', USER_ID)
 
       if (error) {
         console.error('Toggle anchor failed:', error)
@@ -70,6 +71,7 @@ export async function PATCH(request: NextRequest) {
         .from('tasks')
         .update({ completed: false, completed_at: null })
         .eq('id', id)
+        .eq('user_id', USER_ID)
 
       if (error) {
         console.error('Undo task failed:', error)
@@ -90,6 +92,7 @@ export async function PATCH(request: NextRequest) {
       .from('tasks')
       .update({ completed: true, completed_at: new Date().toISOString() })
       .eq('id', id)
+        .eq('user_id', USER_ID)
 
     if (error) {
       console.error('Complete task failed:', error)
@@ -110,3 +113,4 @@ export async function PATCH(request: NextRequest) {
     )
   }
 }
+
