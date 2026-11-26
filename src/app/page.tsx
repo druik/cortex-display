@@ -3,7 +3,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
 
-type CapacityState = 'low' | 'moderate' | 'high' | 'rest'
+import { isCapacityState, visibleTasks, type CapacityState } from '@/lib/display'
 
 interface Task {
   id: string
@@ -77,6 +77,8 @@ export default function CortexDisplay() {
   const [tasks, setTasks] = useState<Task[]>([])
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
+  const pendingTasks = useRef(new Set<string>())
   const [undoTask, setUndoTask] = useState<Task | null>(null)
   const [undoTimeout, setUndoTimeout] = useState<NodeJS.Timeout | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -88,109 +90,105 @@ export default function CortexDisplay() {
   const isLongPress = useRef(false)
 
   async function fetchData() {
-    const { data: capacityData } = await supabase
+    try {
+    const { data: capacityData, error: capacityError } = await supabase
       .from('Capacity')
       .select('state')
       .eq('id', 1)
       .single()
 
-    if (capacityData) {
+    if (capacityError) throw capacityError
+    if (capacityData && isCapacityState(capacityData.state)) {
       setCapacity(capacityData.state as CapacityState)
     }
 
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' })
-    const { data: tasksData } = await supabase
+    const { data: tasksData, error: tasksError } = await supabase
       .from('tasks')
       .select('id, title, due_date, is_anchor, approved_at, created_at')
       .eq('completed', false)
       .eq('approved_date', today)
       .order('approved_at', { ascending: true, nullsFirst: false })
 
+    if (tasksError) throw tasksError
     if (tasksData) {
       setTasks(tasksData)
     }
 
     const eventRes = await fetch('/api/calendar/next')
+    if (!eventRes.ok) throw new Error('Calendar unavailable')
     const eventData = await eventRes.json()
     setEvents(eventData.events || [])
-    setShowFlexEvents(false)
 
     const todayPacific = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' })
-    const { data: completedData } = await supabase
+    const { data: completedData, error: completedError } = await supabase
       .from('tasks')
       .select('id, title')
       .eq('completed', true)
       .gte('completed_at', `${todayPacific}T00:00:00`)
       .order('completed_at', { ascending: false })
 
+    if (completedError) throw completedError
     if (completedData) {
       setCompletedToday(completedData)
     }
 
-    setLoading(false)
+    setLoadError(false)
+    } catch {
+      setLoadError(true)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function updateTask(task: Task, action: 'complete' | 'undo' | 'toggle_anchor') {
+    if (pendingTasks.current.has(task.id)) return null
+    pendingTasks.current.add(task.id)
+    try {
+      const res = await fetch('/api/tasks', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: task.id, action }),
+      })
+      if (!res.ok) throw new Error('Save failed')
+      return await res.json()
+    } catch {
+      setToast('Could not save. Please try again.')
+      setTimeout(() => setToast(null), 4000)
+      return null
+    } finally {
+      pendingTasks.current.delete(task.id)
+    }
   }
 
   async function completeTask(task: Task) {
     if (isLongPress.current) return
-
+    const result = await updateTask(task, 'complete')
+    if (!result) return
     setTasks(prev => prev.filter(t => t.id !== task.id))
+    setCompletedToday(prev => [{ id: task.id, title: task.title }, ...prev.filter(t => t.id !== task.id)])
     setUndoTask(task)
     setToastExiting(false)
-
     if (undoTimeout) clearTimeout(undoTimeout)
-
-    const timeout = setTimeout(async () => {
-      await fetch('/api/tasks', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: task.id }),
-      })
-      setCompletedToday(prev => [{ id: task.id, title: task.title }, ...prev])
-      setToastExiting(true)
-      setTimeout(() => {
-        setUndoTask(null)
-        setToastExiting(false)
-      }, 200)
-    }, 5000)
-
-    setUndoTimeout(timeout)
+    setUndoTimeout(setTimeout(() => setUndoTask(null), 5000))
   }
 
   async function undoComplete() {
     if (!undoTask) return
-
+    const task = undoTask
     if (undoTimeout) clearTimeout(undoTimeout)
-
-    setTasks(prev => [...prev, undoTask].sort((a, b) => {
-      if (!a.due_date) return 1
-      if (!b.due_date) return -1
-      return new Date(a.due_date).getTime() - new Date(b.due_date).getTime()
-    }))
-
-    setCompletedToday(prev => prev.filter(t => t.id !== undoTask.id))
-
-    await fetch('/api/tasks', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: undoTask.id, action: 'undo' }),
-    })
-
+    const result = await updateTask(task, 'undo')
+    if (!result) return
+    setCompletedToday(prev => prev.filter(t => t.id !== task.id))
     setUndoTask(null)
     setUndoTimeout(null)
+    await fetchData()
   }
 
   async function toggleAnchor(task: Task) {
-    const res = await fetch('/api/tasks', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: task.id, action: 'toggle_anchor' }),
-    })
-    const data = await res.json()
-    
-    setTasks(prev => prev.map(t => 
-      t.id === task.id ? { ...t, is_anchor: data.is_anchor } : t
-    ))
-    
+    const data = await updateTask(task, 'toggle_anchor')
+    if (!data) return
+    setTasks(prev => prev.map(t => t.id === task.id ? { ...t, is_anchor: data.is_anchor } : t))
     setToast(data.is_anchor ? `Pinned: ${task.title}` : `Unpinned: ${task.title}`)
     setTimeout(() => setToast(null), 2000)
   }
@@ -216,10 +214,11 @@ export default function CortexDisplay() {
     }, 30000)
 
     // Fetch data on mount and every 30 seconds
-    fetchData()
+    const initialFetch = setTimeout(() => { void fetchData() }, 0)
     const dataInterval = setInterval(fetchData, 30000)
 
     return () => {
+      clearTimeout(initialFetch)
       clearInterval(timeInterval)
       clearInterval(dataInterval)
     }
@@ -228,7 +227,7 @@ export default function CortexDisplay() {
   const anchors = tasks.filter(t => t.is_anchor).sort((a, b) =>
     new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
   )
-  const regularTasks = tasks.filter(t => !t.is_anchor)
+  const regularTasks = visibleTasks(tasks, capacity).filter(t => !t.is_anchor)
 
   if (loading) {
     return (
@@ -247,6 +246,12 @@ export default function CortexDisplay() {
         {formatDate(currentTime)}
       </p>
       <p className="text-[2vw] text-white/30 mb-16">{formatCapacity(capacity)}</p>
+
+      {loadError && (
+        <p role="status" className="text-white/40 mb-8 text-xl">
+          Could not refresh. Showing the last available information.
+        </p>
+      )}
 
       {/* Calendar Events */}
       {events.length > 0 && (() => {
@@ -407,3 +412,4 @@ export default function CortexDisplay() {
     </main>
   )
 }
+

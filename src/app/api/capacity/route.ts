@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js'
 import { NextRequest, NextResponse } from 'next/server'
+import { isValidApiKey } from '@/lib/config'
 import { handleCors, optionsResponse, corsHeaders } from '@/lib/cors'
 
 const supabase = createClient(
@@ -16,6 +17,10 @@ export async function POST(request: NextRequest) {
   if (corsError) return corsError
 
   const origin = request.headers.get('origin')
+
+  if (!isValidApiKey(request.headers.get('x-api-key'))) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders(origin) })
+  }
 
   try {
     const { state } = await request.json()
@@ -52,3 +57,4 @@ export async function POST(request: NextRequest) {
     )
   }
 }
+
